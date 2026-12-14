@@ -1,12 +1,7 @@
 use ab_glyph_rasterizer::{Point as AbPoint, Rasterizer};
 use pathfinder_content::outline::{Contour, ContourIterFlags, Outline};
-#[cfg(feature = "optimize_stroke_broken")]
-use pathfinder_content::segment::{Segment, SegmentFlags, SegmentKind};
-use pathfinder_content::stroke::{LineCap, LineJoin, OutlineStrokeToFill, StrokeStyle};
-#[cfg(feature = "optimize_stroke_broken")]
-use pathfinder_geometry::line_segment::LineSegment2F;
 use pathfinder_geometry::vector::Vector2F;
-use tiny_skia_path::PathBuilder as PathData;
+use tiny_skia_path::{PathBuilder as PathData, PathSegment, Stroke};
 use ttf_parser::{OutlineBuilder, Rect};
 
 use crate::metrics::CharMetrics;
@@ -165,44 +160,52 @@ impl StaticFace {
                 let mut stroke_x_min = (glyph.bbox.x_min as f32 * factor).floor();
                 let mut stroke_y_max = (glyph.bbox.y_max as f32 * factor).ceil();
 
-                // try to render stroke
-                let stroke_bitmap = if stroke_width > 0.0 {
-                    #[cfg(feature = "optimize_stroke_broken")]
-                    let outline = remove_obtuse_angle(&outline);
-                    let mut filler = OutlineStrokeToFill::new(
-                        &outline,
-                        StrokeStyle {
-                            line_width: stroke_width / factor,
-                            line_cap: LineCap::default(),
-                            line_join: LineJoin::Miter(4.0),
-                        },
-                    );
-                    filler.offset();
-                    let outline = filler.into_outline();
-                    let bounds = outline.bounds();
-                    let width =
-                        (bounds.max_x() * factor).ceil() - (bounds.min_x() * factor).floor();
-                    let height =
-                        (bounds.max_y() * factor).ceil() - (bounds.min_y() * factor).floor();
-                    stroke_x_min = (bounds.origin_x() * factor).floor();
-                    stroke_y_max = ((bounds.size().y() + bounds.origin_y()) * factor).ceil();
-                    let mut ras = FontkitRas {
-                        ras: Rasterizer::new(width as usize, height as usize),
-                        factor,
-                        x_min: stroke_x_min,
-                        y_max: stroke_y_max,
-                        prev: None,
-                        start: None,
-                    };
-                    ras.load_outline(outline);
-                    let mut bitmap = vec![0_u8; width as usize * height as usize];
-                    ras.ras.for_each_pixel_2d(|x, y, alpha| {
-                        if x < width as u32 && y < height as u32 {
-                            bitmap[((height as u32 - y - 1) * width as u32 + x) as usize] =
-                                (alpha * 255.0) as u8;
+                // Stroke the original closed path to keep corners joined at large widths.
+                let stroke_bitmap = if stroke_width > 0.0 && factor > 0.0 {
+                    glyph.path.finish().and_then(|path| {
+                        let outline = path.stroke(
+                            &Stroke {
+                                width: stroke_width / factor,
+                                ..Stroke::default()
+                            },
+                            factor,
+                        )?;
+                        let bounds = outline.bounds();
+                        stroke_x_min = (bounds.left() * factor).floor();
+                        stroke_y_max = (bounds.bottom() * factor).ceil();
+                        let width = (bounds.right() * factor).ceil() - stroke_x_min;
+                        let height = stroke_y_max - (bounds.top() * factor).floor();
+                        if width <= 0.0 || height <= 0.0 {
+                            return None;
                         }
-                    });
-                    Some((bitmap, width as u32))
+                        let mut ras = FontkitRas {
+                            ras: Rasterizer::new(width as usize, height as usize),
+                            factor,
+                            x_min: stroke_x_min,
+                            y_max: stroke_y_max,
+                            prev: None,
+                            start: None,
+                        };
+                        for segment in outline.segments() {
+                            match segment {
+                                PathSegment::MoveTo(p) => ras.move_to(p.x, p.y),
+                                PathSegment::LineTo(p) => ras.line_to(p.x, p.y),
+                                PathSegment::QuadTo(p, q) => ras.quad_to(p.x, p.y, q.x, q.y),
+                                PathSegment::CubicTo(p, q, r) => {
+                                    ras.curve_to(p.x, p.y, q.x, q.y, r.x, r.y)
+                                }
+                                PathSegment::Close => ras.close(),
+                            }
+                        }
+                        let mut bitmap = vec![0_u8; width as usize * height as usize];
+                        ras.ras.for_each_pixel_2d(|x, y, alpha| {
+                            if x < width as u32 && y < height as u32 {
+                                bitmap[((height as u32 - y - 1) * width as u32 + x) as usize] =
+                                    (alpha * 255.0) as u8;
+                            }
+                        });
+                        Some((bitmap, width as u32))
+                    })
                 } else {
                     None
                 };
@@ -545,61 +548,4 @@ impl GlyphBitmap {
             GlyphBitmapVariants::Raster(_) => None,
         }
     }
-}
-
-#[cfg(feature = "optimize_stroke_broken")]
-fn calc_distance(p1: Vector2F, p2: Vector2F) -> f32 {
-    ((p1.x() - p2.x()).powi(2) + (p1.y() - p2.y()).powi(2)).sqrt()
-}
-
-#[cfg(feature = "optimize_stroke_broken")]
-fn remove_obtuse_angle(outline: &Outline) -> Outline {
-    let mut segments: Vec<Segment> = vec![];
-    let mut head_index: usize = 0;
-    for contour in outline.contours() {
-        for (index, segment) in contour
-            .iter(ContourIterFlags::IGNORE_CLOSE_SEGMENT)
-            .enumerate()
-        {
-            if index == 0 {
-                head_index = segments.len();
-                segments.push(Segment {
-                    baseline: segment.baseline,
-                    ctrl: segment.ctrl,
-                    kind: SegmentKind::None,
-                    flags: SegmentFlags::FIRST_IN_SUBPATH,
-                });
-            }
-            let from = segment.baseline.from();
-            let to = segment.baseline.to();
-            if segment.is_quadratic() {
-                let ctrl = segment.ctrl.from();
-                let d = segment.baseline.square_length().sqrt();
-                let d1 = calc_distance(ctrl, from);
-                let d2 = calc_distance(ctrl, to);
-                if d1 <= 10.0 || d2 <= 10.0 {
-                    let mut cos = (d1 * d1 + d * d - d2 * d2) / 2.0 * d1 * d;
-                    if cos > 0.0 {
-                        cos = (d2 * d2 + d * d - d1 * d1) / 2.0 * d2 * d;
-                    }
-                    if cos <= 0.0 {
-                        segments.push(Segment::line(LineSegment2F::new(from, to)));
-                        continue;
-                    }
-                }
-            }
-            if segment.is_cubic() {
-                // TODO
-            }
-            segments.push(segment)
-        }
-        let mut last_seg = segments.last().unwrap().clone();
-        let first_seg_pos = segments[head_index].baseline.from();
-        if last_seg.kind == SegmentKind::Line && first_seg_pos == last_seg.baseline.to() {
-            segments.pop();
-        }
-        last_seg.flags = SegmentFlags::CLOSES_SUBPATH;
-        segments.push(last_seg);
-    }
-    Outline::from_segments(segments.into_iter())
 }

@@ -78,6 +78,7 @@ ras = [
     "png",
     "fast_image_resize",
 ]
+# Kept for downstream manifests; all glyphs now use the same stroker.
 optimize_stroke_broken = []
 wit = ["wit-bindgen-rt"]
 
